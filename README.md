@@ -1,64 +1,88 @@
 # FreeAI
 
-A mobile-responsive **React** chat client for free LLMs. It speaks the OpenAI
-HTTP API, so it works out of the box with
-[FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) — a self-hosted proxy
-that stitches together ~60 free-tier models from 11 providers (Google, Groq,
-Cerebras, SambaNova, Mistral, OpenRouter, GitHub Models, Cohere, Cloudflare,
-Z.ai, NVIDIA NIM) behind a single endpoint.
+A mobile-friendly React.js chat client that talks to every credible **free-tier LLM provider**
+through a single UI. Bring your own keys; FreeAI just points requests at whichever provider has
+budget left.
+
+Inspired by [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi). Where FreeLLMAPI is a
+self-hosted Node proxy with an admin dashboard, this repo is the **front-end-only equivalent**:
+a static React/Vite app you can run locally or deploy to any static host (GitHub Pages, Vercel,
+Netlify, Cloudflare Pages, etc.).
+
+> ⚠ **Personal-use only.** API keys live in your browser's `localStorage`. Don't host this app
+> publicly with your real keys; any script on the origin can read them. Each provider's terms
+> of service apply.
+
+---
 
 ## Features
 
-- 📱 **Mobile-first UI** — slide-in sidebar, safe-area aware, fluid breakpoints at 600 / 900 / 1200 px.
-- 🔌 **OpenAI-compatible** — works with any `/v1/chat/completions` + `/v1/models` endpoint, not just FreeLLMAPI.
-- 🧠 **Auto-discovers models** — fetches `/v1/models` and groups them by provider in the picker.
-- ⚡ **Streaming responses** — Server-Sent Events parsed in the browser, with a Stop button to cancel.
-- 💾 **Local-only** — base URL, API key, and conversations live in `localStorage`, never leave the browser.
-- 🗂️ **Provider catalog** — the FreeLLMAPI free-tier table baked in, with live model counts per provider.
+- **One UI for 60+ free models** across 11 providers — Groq, OpenRouter, Mistral, Google
+  Gemini, Cerebras, SambaNova, GitHub Models, Cloudflare Workers AI, Z.ai, Cohere, NVIDIA NIM.
+- **Auto-routing fallback chain.** Pick a specific model, or set provider to *Auto* and FreeAI
+  walks the catalog of providers you've configured until one succeeds — same idea as
+  FreeLLMAPI's `model: "auto"` mode.
+- **Mobile responsive.** Hamburger nav on small screens, full-bleed chat composer, sticky
+  header, hand-tuned breakpoints.
+- **Local-first.** No backend. Keys, chats, and prefs are stored only in `localStorage`.
+- **Dark mode by default.**
 
 ## Quick start
 
 ```bash
-# In one terminal: run the FreeLLMAPI proxy on http://localhost:3001
-git clone https://github.com/tashfeenahmed/freellmapi.git
-cd freellmapi && npm install && npm run dev
-
-# In another: run this client
-git clone https://github.com/efeaizesogie/Freeai.git
-cd Freeai && npm install && npm run dev
-# open http://localhost:5173
+npm install
+npm run dev          # http://localhost:5173
 ```
 
-The client defaults to `http://localhost:3001/v1`. To point it elsewhere, open
-**Settings** and update the base URL (and optionally an API key, sent as
-`Authorization: Bearer …`).
+Open the dev server, head to **Settings**, paste a free API key from any provider (Groq and
+Mistral are both no-card and very generous), then jump to **Chat**.
 
-## Project layout
+For a static build:
+
+```bash
+npm run build
+npm run preview
+```
+
+The output in `dist/` is fully static and can be deployed anywhere.
+
+## Provider notes
+
+| Provider | Browser-callable | Notes |
+| --- | --- | --- |
+| Groq | ✅ | Fastest tokens; 1000 RPD per model |
+| OpenRouter | ✅ | 19 `:free` models pooled |
+| Mistral | ✅ | Largest free pool of any provider |
+| Google Gemini | ✅ | Uses `?key=` query param, not Bearer auth |
+| Cerebras | ✅ | OpenAI-compatible |
+| SambaNova | ✅ | OpenAI-compatible |
+| GitHub Models | ✅ | Use a fine-grained PAT |
+| Z.ai | ✅ | OpenAI-compatible |
+| Cohere | ✅ | Custom v2 chat schema |
+| Cloudflare Workers AI | ⚠ proxy required | Needs `account_id` in URL — set both in Settings |
+| NVIDIA NIM | ⚠ proxy required | CORS-restricted; works behind a proxy |
+
+CORS is decided by each provider — if a provider blocks browsers, requests will fail with a
+network error and FreeAI will skip to the next provider in the fallback chain.
+
+## Architecture
 
 ```
 src/
-  App.jsx                 top-level state, persistence, view switching
-  main.jsx                React entrypoint
-  components/
-    TopBar.jsx            brand, hamburger, tab nav, "New" CTA
-    Sidebar.jsx           conversation history + provider/settings shortcuts
-    ChatView.jsx          model picker, message list, input, streaming
-    ModelPicker.jsx       <select> grouped by inferred provider
-    MessageList.jsx       autoscrolling message log with streaming caret
-    MessageInput.jsx      auto-growing textarea, Enter-to-send, Stop button
-    CatalogView.jsx       provider catalog mirrored from FreeLLMAPI
-    SettingsView.jsx      base URL, API key, temperature, reset
-  lib/
-    api.js                listModels + streamChat (SSE parser)
-    providers.js          static provider catalog + inferProvider() heuristic
-    storage.js            namespaced localStorage helper
-  styles/global.css       single mobile-first stylesheet
+├── App.tsx              ← shell + routing + mobile nav
+├── main.tsx             ← BrowserRouter entry point
+├── styles.css           ← design tokens + responsive styles
+├── data/providers.ts    ← catalog (60+ models, 11 providers)
+├── lib/
+│   ├── llm.ts           ← provider adapters + auto-fallback router
+│   └── storage.ts       ← localStorage helpers (keys, chats, prefs)
+└── pages/
+    ├── Home.tsx         ← landing page + provider catalog
+    ├── Settings.tsx     ← API key management
+    └── Chat.tsx         ← chat UI with provider/model selector
 ```
 
-## Notes
+## License
 
-- This client does not store keys server-side; everything is in your browser.
-- For non-localhost proxies, your server must allow CORS for this origin.
-- Built for personal use only — each upstream provider's ToS still applies.
-
-Built with React 18 + Vite. MIT licensed.
+MIT. See [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) for the original
+backend-proxy version that inspired this app.
