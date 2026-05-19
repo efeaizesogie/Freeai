@@ -1,5 +1,10 @@
 import { PROVIDER_BY_ID, type ProviderId, type ProviderInfo } from "../data/providers";
-import type { ChatMessage, KeyStore } from "./storage";
+import {
+  loadModels,
+  type ChatMessage,
+  type DiscoveredModel,
+  type KeyStore,
+} from "./storage";
 
 /**
  * Provider clients. Every adapter implements `chat()` and returns the
@@ -188,10 +193,151 @@ const ADAPTERS: Record<ProviderId, Adapter> = {
 };
 
 /* -------------------------------------------------------------------------- */
+/* Live model discovery                                                       */
+/* -------------------------------------------------------------------------- */
+
+type Lister = (
+  apiKey: string,
+  signal?: AbortSignal,
+  extra?: { accountId?: string },
+) => Promise<DiscoveredModel[]>;
+
+async function getJson(
+  url: string,
+  apiKey: string | null,
+  signal?: AbortSignal,
+  extraHeaders: Record<string, string> = {},
+): Promise<unknown> {
+  const headers: Record<string, string> = { ...extraHeaders };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const res = await fetch(url, { headers, signal });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`${res.status} ${res.statusText}${text ? ` — ${text.slice(0, 200)}` : ""}`);
+  }
+  return res.json();
+}
+
+/** Most providers follow the OpenAI `{ data: [{id, ...}] }` shape. */
+async function listOpenAI(
+  url: string,
+  apiKey: string,
+  signal?: AbortSignal,
+  extraHeaders: Record<string, string> = {},
+): Promise<DiscoveredModel[]> {
+  const json = (await getJson(url, apiKey, signal, extraHeaders)) as {
+    data?: { id?: string; name?: string }[];
+  };
+  return (json.data ?? [])
+    .filter((m): m is { id: string; name?: string } => typeof m?.id === "string" && m.id.length > 0)
+    .map((m) => ({ id: m.id, label: m.name }));
+}
+
+const LISTERS: Record<ProviderId, Lister> = {
+  groq: (key, signal) =>
+    listOpenAI("https://api.groq.com/openai/v1/models", key, signal),
+
+  openrouter: async (_key, signal) => {
+    // OpenRouter's /models is public; we deliberately filter to ":free" tier.
+    const json = (await getJson("https://openrouter.ai/api/v1/models", null, signal)) as {
+      data?: { id?: string; name?: string }[];
+    };
+    return (json.data ?? [])
+      .filter((m): m is { id: string; name?: string } => typeof m?.id === "string")
+      .filter((m) => m.id.endsWith(":free"))
+      .map((m) => ({ id: m.id, label: m.name }));
+  },
+
+  mistral: (key, signal) => listOpenAI("https://api.mistral.ai/v1/models", key, signal),
+
+  cerebras: (key, signal) => listOpenAI("https://api.cerebras.ai/v1/models", key, signal),
+
+  sambanova: (key, signal) => listOpenAI("https://api.sambanova.ai/v1/models", key, signal),
+
+  github: (key, signal) =>
+    listOpenAI("https://models.github.ai/catalog/models", key, signal).catch(async () => {
+      // Fallback path used by older GitHub Models endpoints.
+      const json = (await getJson(
+        "https://models.github.ai/inference/models",
+        key,
+        signal,
+      )) as { data?: { id?: string }[] };
+      return (json.data ?? [])
+        .filter((m): m is { id: string } => typeof m?.id === "string")
+        .map((m) => ({ id: m.id }));
+    }),
+
+  zai: (key, signal) =>
+    listOpenAI("https://api.z.ai/api/paas/v4/models", key, signal),
+
+  cohere: async (key, signal) => {
+    // Cohere v1 returns `{ models: [{name, endpoints, ...}] }`.
+    const json = (await getJson(
+      "https://api.cohere.com/v1/models?page_size=200",
+      key,
+      signal,
+    )) as { models?: { name?: string; endpoints?: string[] }[] };
+    return (json.models ?? [])
+      .filter(
+        (m): m is { name: string; endpoints?: string[] } =>
+          typeof m?.name === "string" && (m.endpoints ?? []).includes("chat"),
+      )
+      .map((m) => ({ id: m.name }));
+  },
+
+  gemini: async (key, signal) => {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+      key,
+    )}`;
+    const json = (await getJson(url, null, signal)) as {
+      models?: { name?: string; displayName?: string; supportedGenerationMethods?: string[] }[];
+    };
+    return (json.models ?? [])
+      .filter(
+        (m): m is { name: string; displayName?: string; supportedGenerationMethods?: string[] } =>
+          typeof m?.name === "string" &&
+          (m.supportedGenerationMethods ?? []).includes("generateContent"),
+      )
+      .map((m) => ({
+        id: m.name.replace(/^models\//, ""),
+        label: m.displayName,
+      }));
+  },
+
+  cloudflare: async (key, signal, extra) => {
+    if (!extra?.accountId) throw new Error("Cloudflare needs an account ID.");
+    const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(
+      extra.accountId,
+    )}/ai/models/search?per_page=100&task=Text%20Generation`;
+    const json = (await getJson(url, key, signal)) as {
+      result?: { name?: string; description?: string }[];
+    };
+    return (json.result ?? [])
+      .filter((m): m is { name: string; description?: string } => typeof m?.name === "string")
+      .map((m) => ({ id: m.name }));
+  },
+
+  nvidia: (key, signal) =>
+    listOpenAI("https://integrate.api.nvidia.com/v1/models", key, signal),
+};
+
+export async function discoverModels(
+  provider: ProviderId,
+  apiKey: string,
+  extra?: { accountId?: string },
+  signal?: AbortSignal,
+): Promise<DiscoveredModel[]> {
+  return LISTERS[provider](apiKey, signal, extra);
+}
+
+/* -------------------------------------------------------------------------- */
 /* Router                                                                     */
 /* -------------------------------------------------------------------------- */
 
 function defaultModel(p: ProviderInfo): string {
+  // Prefer the live-discovered model list (always in sync with the provider).
+  const discovered = loadModels()[p.id]?.models ?? [];
+  if (discovered.length > 0) return discovered[0].id;
   return p.models[0]?.id ?? "";
 }
 

@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { PROVIDERS, PROVIDER_BY_ID, type ProviderId } from "../data/providers";
+import { PROVIDERS, PROVIDER_BY_ID } from "../data/providers";
 import { runChat } from "../lib/llm";
 import {
   loadChats,
   loadKeys,
+  loadModels,
   loadPrefs,
   saveChats,
   savePrefs,
   newId,
   type ChatMessage,
   type ChatSession,
+  type DiscoveredModel,
   type Prefs,
 } from "../lib/storage";
 
@@ -64,21 +66,28 @@ export default function Chat() {
 
   const keys = loadKeys();
   const configuredCount = Object.values(keys).filter((k) => k?.apiKey).length;
+  const discovered = loadModels();
 
-  // Available models for the currently selected provider.
-  const modelOptions = useMemo(() => {
+  // Available models for the currently selected provider — prefer the live
+  // list discovered from the provider's /models endpoint, fall back to the
+  // baked-in catalog so the dropdown always has *something*.
+  const modelOptions = useMemo<DiscoveredModel[]>(() => {
     if (prefs.provider === "auto") return [];
-    return PROVIDER_BY_ID[prefs.provider].models;
-  }, [prefs.provider]);
+    const live = discovered[prefs.provider]?.models ?? [];
+    if (live.length > 0) return live;
+    return PROVIDER_BY_ID[prefs.provider].models.map((m) => ({ id: m.id, label: m.label }));
+  }, [prefs.provider, discovered]);
 
-  // Keep prefs.model in sync when provider changes.
+  const liveCount = prefs.provider !== "auto" ? discovered[prefs.provider]?.models?.length ?? 0 : 0;
+
+  // Keep prefs.model in sync when provider/discovery changes.
   useEffect(() => {
     if (prefs.provider === "auto") return;
-    const valid = PROVIDER_BY_ID[prefs.provider].models.some((m) => m.id === prefs.model);
+    const valid = modelOptions.some((m) => m.id === prefs.model);
     if (!valid) {
-      setPrefs((p) => ({ ...p, model: PROVIDER_BY_ID[prefs.provider as ProviderId].models[0]?.id ?? "" }));
+      setPrefs((p) => ({ ...p, model: modelOptions[0]?.id ?? "" }));
     }
-  }, [prefs.provider, prefs.model]);
+  }, [prefs.provider, prefs.model, modelOptions]);
 
   const updateActive = (patch: (s: ChatSession) => ChatSession) => {
     setSessions((prev) => prev.map((s) => (s.id === activeId ? patch(s) : s)));
@@ -224,13 +233,18 @@ export default function Chat() {
             >
               {modelOptions.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.label}
+                  {m.label ?? m.id}
                 </option>
               ))}
             </select>
           )}
 
           <span className="sep" />
+          {prefs.provider !== "auto" && liveCount === 0 && keys[prefs.provider]?.apiKey && (
+            <span className="tag" style={{ color: "var(--warn)" }} title="Run 'Discover models' in Settings">
+              catalog only
+            </span>
+          )}
           <span className="tag muted" title="Number of providers with a saved key">
             {configuredCount}/{PROVIDERS.length} keys
           </span>
