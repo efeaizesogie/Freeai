@@ -1,15 +1,26 @@
 import { useEffect, useState } from "react";
 import { PROVIDERS } from "../data/providers";
 import type { ProviderId } from "../data/providers";
-import { loadKeys, saveKeys, type KeyStore } from "../lib/storage";
+import { discoverModels } from "../lib/llm";
+import {
+  loadKeys,
+  loadModels,
+  saveKeys,
+  setDiscovered,
+  type KeyStore,
+  type ModelStore,
+} from "../lib/storage";
 
 export default function Settings() {
   const [keys, setKeys] = useState<KeyStore>({});
+  const [models, setModels] = useState<ModelStore>({});
   const [reveal, setReveal] = useState<Record<string, boolean>>({});
+  const [discovering, setDiscovering] = useState<Record<string, boolean>>({});
   const [savedAt, setSavedAt] = useState<number | null>(null);
 
   useEffect(() => {
     setKeys(loadKeys());
+    setModels(loadModels());
   }, []);
 
   const update = (id: ProviderId, patch: Partial<{ apiKey: string; accountId: string }>) => {
@@ -19,6 +30,8 @@ export default function Settings() {
       // Strip empty entries so the UI doesn't show "connected" for blanks.
       if (!next[id]?.apiKey?.trim()) {
         delete next[id];
+        // Also drop any cached models for an unset provider.
+        setModels(setDiscovered(id, null));
       }
       saveKeys(next);
       return next;
@@ -26,10 +39,33 @@ export default function Settings() {
     setSavedAt(Date.now());
   };
 
+  const refreshModels = async (id: ProviderId) => {
+    const stored = keys[id];
+    if (!stored?.apiKey) return;
+    setDiscovering((d) => ({ ...d, [id]: true }));
+    try {
+      const list = await discoverModels(id, stored.apiKey, { accountId: stored.accountId });
+      setModels(setDiscovered(id, { models: list, fetchedAt: Date.now() }));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setModels(
+        setDiscovered(id, {
+          models: models[id]?.models ?? [],
+          fetchedAt: Date.now(),
+          error: msg,
+        }),
+      );
+    } finally {
+      setDiscovering((d) => ({ ...d, [id]: false }));
+    }
+  };
+
   const clearAll = () => {
     if (!confirm("Clear every saved API key from this browser?")) return;
     saveKeys({});
     setKeys({});
+    setModels({});
+    localStorage.removeItem("freeai.models.v1");
     setSavedAt(Date.now());
   };
 
@@ -53,6 +89,8 @@ export default function Settings() {
         const fieldId = `key-${p.id}`;
         const accountId = `acct-${p.id}`;
         const isRevealed = reveal[p.id] ?? false;
+        const discovery = models[p.id];
+        const isDiscovering = discovering[p.id];
         return (
           <div
             key={p.id}
@@ -67,6 +105,11 @@ export default function Settings() {
               ) : (
                 <span className="tag muted">empty</span>
               )}
+              {discovery?.models?.length ? (
+                <span className="tag" title={`Discovered at ${new Date(discovery.fetchedAt).toLocaleString()}`}>
+                  {discovery.models.length} live models
+                </span>
+              ) : null}
               <span className="spacer" />
               <a className="btn ghost" href={p.keyUrl} target="_blank" rel="noreferrer">
                 Get a key →
@@ -108,6 +151,29 @@ export default function Settings() {
                   value={stored?.accountId ?? ""}
                   onChange={(e) => update(p.id, { accountId: e.target.value })}
                 />
+              </div>
+            )}
+
+            {stored?.apiKey && (
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => refreshModels(p.id)}
+                  disabled={isDiscovering}
+                >
+                  {isDiscovering ? "Discovering…" : discovery ? "Refresh models" : "Discover models"}
+                </button>
+                {discovery?.error && (
+                  <span style={{ color: "#fca5a5", fontSize: 12 }}>
+                    {discovery.error}
+                  </span>
+                )}
+                {!discovery && (
+                  <span style={{ color: "var(--text-3)", fontSize: 12 }}>
+                    Click to populate the live model list (recommended — model IDs change often).
+                  </span>
+                )}
               </div>
             )}
 
