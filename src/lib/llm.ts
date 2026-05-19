@@ -1,6 +1,7 @@
 import { PROVIDER_BY_ID, type ProviderId, type ProviderInfo } from "../data/providers";
 import {
   loadModels,
+  saveModels,
   type ChatMessage,
   type DiscoveredModel,
   type KeyStore,
@@ -334,10 +335,32 @@ export async function discoverModels(
 /* Router                                                                     */
 /* -------------------------------------------------------------------------- */
 
-function defaultModel(p: ProviderInfo): string {
-  // Prefer the live-discovered model list (always in sync with the provider).
-  const discovered = loadModels()[p.id]?.models ?? [];
-  if (discovered.length > 0) return discovered[0].id;
+/** Discover models for a provider and write the result to localStorage. */
+async function ensureDiscovered(
+  provider: ProviderId,
+  apiKey: string,
+  extra?: { accountId?: string },
+): Promise<DiscoveredModel[]> {
+  const cached = loadModels()[provider]?.models ?? [];
+  if (cached.length > 0) return cached;
+  try {
+    const list = await LISTERS[provider](apiKey, undefined, extra);
+    const next = loadModels();
+    next[provider] = { models: list, fetchedAt: Date.now() };
+    saveModels(next);
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Pick a model for a given provider. Always prefers a live-discovered ID;
+ * the catalog default is only used if discovery returned nothing.
+ */
+function pickModel(p: ProviderInfo): string {
+  const live = loadModels()[p.id]?.models ?? [];
+  if (live.length > 0) return live[0].id;
   return p.models[0]?.id ?? "";
 }
 
@@ -349,7 +372,7 @@ function defaultModel(p: ProviderInfo): string {
 function buildPlan(req: ChatRequest, keys: KeyStore): { provider: ProviderId; model: string }[] {
   if (req.provider) {
     const info = PROVIDER_BY_ID[req.provider];
-    return [{ provider: req.provider, model: req.model || defaultModel(info) }];
+    return [{ provider: req.provider, model: req.model || pickModel(info) }];
   }
   const plan: { provider: ProviderId; model: string }[] = [];
   for (const provider of Object.keys(PROVIDER_BY_ID) as ProviderId[]) {
@@ -357,12 +380,36 @@ function buildPlan(req: ChatRequest, keys: KeyStore): { provider: ProviderId; mo
     if (!info.browserCallable) continue;
     const stored = keys[provider];
     if (!stored?.apiKey) continue;
-    plan.push({ provider, model: defaultModel(info) });
+    plan.push({ provider, model: pickModel(info) });
   }
   return plan;
 }
 
+/** True when the provider's response code/body looks like a model-id problem. */
+function isModelNotFound(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(404|400)\b/.test(msg) && /(model|not found|does not exist|deprecated|unavailable)/i.test(msg);
+}
+
 export async function runChat(req: ChatRequest, keys: KeyStore): Promise<ChatResult> {
+  // Lazy-discover models for everyone we plan to call. If a key is fresh
+  // and the user hasn't opened Settings, this is what makes "auto" mode
+  // not blow up on stale catalog IDs.
+  if (req.provider) {
+    const stored = keys[req.provider];
+    if (stored?.apiKey) {
+      await ensureDiscovered(req.provider, stored.apiKey, { accountId: stored.accountId });
+    }
+  } else {
+    await Promise.all(
+      (Object.keys(PROVIDER_BY_ID) as ProviderId[])
+        .filter((p) => PROVIDER_BY_ID[p].browserCallable && keys[p]?.apiKey)
+        .map((p) =>
+          ensureDiscovered(p, keys[p]!.apiKey, { accountId: keys[p]!.accountId }),
+        ),
+    );
+  }
+
   const plan = buildPlan(req, keys);
   if (plan.length === 0) {
     throw new Error(
@@ -384,20 +431,51 @@ export async function runChat(req: ChatRequest, keys: KeyStore): Promise<ChatRes
       errors.push(`${step.provider}: no API key`);
       continue;
     }
-    try {
-      const content = await ADAPTERS[step.provider](
-        stored.apiKey,
-        step.model,
-        messages,
-        req.signal,
-        { accountId: stored.accountId },
-      );
-      return { content, provider: step.provider, model: step.model };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      errors.push(`${step.provider} (${step.model}): ${msg}`);
-      // Bail out immediately on user abort — no point retrying.
-      if (req.signal?.aborted) throw new Error("Request cancelled");
+
+    let model = step.model;
+    let attempt = 0;
+    while (true) {
+      try {
+        const content = await ADAPTERS[step.provider](
+          stored.apiKey,
+          model,
+          messages,
+          req.signal,
+          { accountId: stored.accountId },
+        );
+        return { content, provider: step.provider, model };
+      } catch (e) {
+        // User pressed Stop — don't retry, just propagate.
+        if (req.signal?.aborted) throw new Error("Request cancelled");
+
+        // If the model id is stale, force a fresh /models pull and retry
+        // once with the first live id. This is what makes "model not found"
+        // self-heal without the user touching Settings.
+        if (isModelNotFound(e) && attempt === 0) {
+          attempt += 1;
+          try {
+            const fresh = await LISTERS[step.provider](
+              stored.apiKey,
+              req.signal,
+              { accountId: stored.accountId },
+            );
+            if (fresh.length > 0) {
+              const all = loadModels();
+              all[step.provider] = { models: fresh, fetchedAt: Date.now() };
+              saveModels(all);
+              const nextId = fresh.find((m) => m.id !== model)?.id ?? fresh[0].id;
+              model = nextId;
+              continue;
+            }
+          } catch {
+            /* fall through to error path below */
+          }
+        }
+
+        const msg = e instanceof Error ? e.message : String(e);
+        errors.push(`${step.provider} (${model}): ${msg}`);
+        break;
+      }
     }
   }
   throw new Error(`All providers failed.\n${errors.join("\n")}`);

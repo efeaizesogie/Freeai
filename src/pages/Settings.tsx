@@ -23,6 +23,28 @@ export default function Settings() {
     setModels(loadModels());
   }, []);
 
+  // Auto-discover models for any newly-added key. The user shouldn't have to
+  // click a button for the chat dropdown to be accurate.
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      for (const p of PROVIDERS) {
+        const stored = keys[p.id];
+        if (!stored?.apiKey) continue;
+        if (models[p.id]?.models?.length) continue;
+        if (discovering[p.id]) continue;
+        if (p.id === "cloudflare" && !stored.accountId) continue;
+        void refreshModels(p.id);
+      }
+    }, 600);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keys]);
+
   const update = (id: ProviderId, patch: Partial<{ apiKey: string; accountId: string }>) => {
     setKeys((prev) => {
       const current = prev[id] ?? { apiKey: "" };
